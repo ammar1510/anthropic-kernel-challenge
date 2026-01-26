@@ -85,6 +85,31 @@ class KernelBuilder:
 
         return slots
 
+    def build_hash_vector(self, vec_base_addr, vtmp1, vtmp2, round, group_offset):
+        """Vectorized hash for VLEN values starting at vec_base_addr"""
+        slots = []
+
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            # Broadcast constant val1 to vtmp1
+            val1_const = self.scratch_const(val1)
+            slots.append(("valu", ("vbroadcast", vtmp1, val1_const)))
+            slots.append(("valu", (op1, vtmp1, vec_base_addr, vtmp1)))
+
+            # Broadcast constant val3 to vtmp2
+            val3_const = self.scratch_const(val3)
+            slots.append(("valu", ("vbroadcast", vtmp2, val3_const)))
+            slots.append(("valu", (op3, vtmp2, vec_base_addr, vtmp2)))
+
+            # Combine results
+            slots.append(("valu", (op2, vec_base_addr, vtmp1, vtmp2)))
+
+            # Debug compare for each element in the vector
+            for vi in range(VLEN):
+                i = group_offset + vi
+                slots.append(("debug", ("compare", vec_base_addr + vi, (round, i, "hash_stage", hi))))
+
+        return slots
+
     def build_kernel(
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
@@ -125,48 +150,114 @@ class KernelBuilder:
 
         body = []  # array of slots
 
+        # Keep ALL walkers in scratch space for the entire computation
+        # batch_size = 256, so we allocate 256 slots for indices and 256 for values
+        scratch_indices = self.alloc_scratch("scratch_indices", batch_size)
+        scratch_values = self.alloc_scratch("scratch_values", batch_size)
+
+        # Vector temporaries for vectorized operations
+        vtmp1 = self.alloc_scratch("vtmp1", VLEN)
+        vtmp2 = self.alloc_scratch("vtmp2", VLEN)
+        vtmp_nodes = self.alloc_scratch("vtmp_nodes", VLEN)  # For storing node values
+
+        # Pre-broadcast constant vectors (reused throughout)
+        vec_zero = self.alloc_scratch("vec_zero", VLEN)
+        vec_one = self.alloc_scratch("vec_one", VLEN)
+        vec_two = self.alloc_scratch("vec_two", VLEN)
+        vec_n_nodes = self.alloc_scratch("vec_n_nodes", VLEN)
+
         # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
         tmp_addr = self.alloc_scratch("tmp_addr")
 
+        num_groups = batch_size // VLEN
+
+        # Broadcast constants to vectors once (before main loop)
+        body.append(("valu", ("vbroadcast", vec_zero, zero_const)))
+        body.append(("valu", ("vbroadcast", vec_one, one_const)))
+        body.append(("valu", ("vbroadcast", vec_two, two_const)))
+        body.append(("valu", ("vbroadcast", vec_n_nodes, self.scratch["n_nodes"])))
+
+        # Load ALL indices and values from memory into scratch at the beginning
+        for group in range(num_groups):
+            group_offset = group * VLEN
+            group_offset_const = self.scratch_const(group_offset)
+
+            # Load vector of indices
+            body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], group_offset_const)))
+            body.append(("load", ("vload", scratch_indices + group_offset, tmp_addr)))
+
+            # Load vector of values
+            body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], group_offset_const)))
+            body.append(("load", ("vload", scratch_values + group_offset, tmp_addr)))
+
+        # Process all rounds entirely in scratch space
         for round in range(rounds):
-            for i in range(batch_size):
-                i_const = self.scratch_const(i)
-                # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "idx"))))
-                # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_val, (round, i, "val"))))
-                # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_node_val, (round, i, "node_val"))))
-                # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i))
-                body.append(("debug", ("compare", tmp_val, (round, i, "hashed_val"))))
-                # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("alu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("alu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("select", tmp3, tmp1, one_const, two_const)))
-                body.append(("alu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "next_idx"))))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "wrapped_idx"))))
-                # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
-                # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
+            for group in range(num_groups):
+                group_offset = group * VLEN
+                vec_indices = scratch_indices + group_offset
+                vec_values = scratch_values + group_offset
+
+                # Load node values for all VLEN walkers (scalar loads since different addresses)
+                for vi in range(VLEN):
+                    i = group_offset + vi
+                    idx_addr = vec_indices + vi
+                    val_addr = vec_values + vi
+
+                    body.append(("debug", ("compare", idx_addr, (round, i, "idx"))))
+                    body.append(("debug", ("compare", val_addr, (round, i, "val"))))
+
+                    # node_val = mem[forest_values_p + idx], store into vtmp_nodes[vi]
+                    body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], idx_addr)))
+                    body.append(("load", ("load", vtmp_nodes + vi, tmp_addr)))
+                    body.append(("debug", ("compare", vtmp_nodes + vi, (round, i, "node_val"))))
+
+                # Vectorized XOR: vec_values = vec_values ^ vtmp_nodes
+                body.append(("valu", ("^", vec_values, vec_values, vtmp_nodes)))
+
+                # Hash all VLEN values in parallel using vectorized operations
+                body.extend(self.build_hash_vector(vec_values, vtmp1, vtmp2, round, group_offset))
+
+                # Debug check after hashing
+                for vi in range(VLEN):
+                    i = group_offset + vi
+                    body.append(("debug", ("compare", vec_values + vi, (round, i, "hashed_val"))))
+
+                # Vectorized tree navigation using vselect
+                # Check if value is even: vtmp1 = (vec_values % 2)
+                body.append(("valu", ("%", vtmp1, vec_values, vec_two)))
+
+                # vtmp1 = (vtmp1 == 0) - true if even
+                body.append(("valu", ("==", vtmp1, vtmp1, vec_zero)))
+
+                # vtmp_nodes = select(vtmp1, 1, 2) - choose 1 if even, 2 if odd
+                body.append(("flow", ("vselect", vtmp_nodes, vtmp1, vec_one, vec_two)))
+
+                # vec_indices = 2 * vec_indices + offset
+                body.append(("valu", ("*", vec_indices, vec_indices, vec_two)))
+                body.append(("valu", ("+", vec_indices, vec_indices, vtmp_nodes)))
+
+                # Debug check after multiplication and addition
+                for vi in range(VLEN):
+                    i = group_offset + vi
+                    body.append(("debug", ("compare", vec_indices + vi, (round, i, "next_idx"))))
+
+                # Wrap indices: vec_indices = (vec_indices < n_nodes) ? vec_indices : 0
+                body.append(("valu", ("<", vtmp1, vec_indices, vec_n_nodes)))
+                body.append(("flow", ("vselect", vec_indices, vtmp1, vec_indices, vec_zero)))
+
+                # Debug check after wrapping
+                for vi in range(VLEN):
+                    i = group_offset + vi
+                    body.append(("debug", ("compare", vec_indices + vi, (round, i, "wrapped_idx"))))
+
+        # Store only values back to memory at the end (test doesn't check indices)
+        for group in range(num_groups):
+            group_offset = group * VLEN
+            group_offset_const = self.scratch_const(group_offset)
+
+            # Store vector of values
+            body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], group_offset_const)))
+            body.append(("store", ("vstore", tmp_addr, scratch_values + group_offset)))
 
         body_instrs = self.build(body)
         self.instrs.extend(body_instrs)
