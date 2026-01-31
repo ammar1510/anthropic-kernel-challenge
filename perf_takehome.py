@@ -520,17 +520,25 @@ class Renderer:
         print(f"\n{'='*60}")
         print("FIRST 10 UNDER-UTILIZED BUNDLES (VALU < 6)")
         print(f"{'='*60}")
-        count = 0
-        for i, instr in enumerate(instrs):
+        under_utilized = [(i, instr) for i, instr in enumerate(instrs) if len(instr.get("valu", [])) < 6]
+        for i, instr in under_utilized[:10]:
             valu_ops = instr.get("valu", [])
-            if len(valu_ops) < 6:
-                other_engines = {k: len(v) for k, v in instr.items() if k != "valu"}
-                print(f"Bundle {i}: VALU={len(valu_ops)}, others={other_engines}")
-                if valu_ops:
-                    print(f"  VALU ops: {[op[0] if isinstance(op, tuple) else op for op in valu_ops[:3]]}...")
-                count += 1
-                if count >= 10:
-                    break
+            other_engines = {k: len(v) for k, v in instr.items() if k != "valu"}
+            print(f"Bundle {i}: VALU={len(valu_ops)}, others={other_engines}")
+
+        print(f"\n{'='*60}")
+        print("LAST 10 UNDER-UTILIZED BUNDLES (VALU < 6)")
+        print(f"{'='*60}")
+        for i, instr in under_utilized[-10:]:
+            valu_ops = instr.get("valu", [])
+            other_engines = {k: len(v) for k, v in instr.items() if k != "valu"}
+            print(f"Bundle {i}: VALU={len(valu_ops)}, others={other_engines}")
+
+        # Check if there are any in the middle (main loop)
+        mid_start = n_bundles // 4
+        mid_end = 3 * n_bundles // 4
+        mid_under = [(i, instr) for i, instr in under_utilized if mid_start < i < mid_end]
+        print(f"\n{len(mid_under)} under-utilized bundles in middle (bundles {mid_start}-{mid_end})")
 
         return stats
 
@@ -724,28 +732,39 @@ class KernelBuilder:
     def build_hash_ir(self, val: Op, hash_consts: list[tuple[Op, Op]], batch_id: int, round_num: int, batch_offset: int) -> Op:
         """Build the 6-stage hash as IR operations.
 
-        hash_consts: pre-broadcast constant vectors (shared across all batches)
+        hash_consts: pre-broadcast constant vectors, now includes fused multipliers
+        Format: [(const1, const3, fused_mult or None), ...]
+
+        Fusion optimization: For stages where op1="+" and op2="+":
+          (val + c1) + (val << shift) = val * (1 + (1<<shift)) + c1
+        This reduces 3 ops to 1 multiply_add.
         """
         for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
-            const1, const3 = hash_consts[hi]
+            const1, const3, fused_mult = hash_consts[hi]
 
-            # tmp1 = op1(val, const1)
-            if op1 == "+":
-                tmp1 = self.add_op(val, const1, batch_id)
-            else:  # "^"
-                tmp1 = self.xor_op(val, const1, batch_id)
+            # Check for fusion opportunity: op1="+" and op2="+" and op3="<<"
+            if op1 == "+" and op2 == "+" and op3 == "<<" and fused_mult is not None:
+                # Fused: val * (1 + (1<<shift)) + c1
+                val = self.multiply_add(val, fused_mult, const1, batch_id)
+            else:
+                # Standard 3-op path
+                # tmp1 = op1(val, const1)
+                if op1 == "+":
+                    tmp1 = self.add_op(val, const1, batch_id)
+                else:  # "^"
+                    tmp1 = self.xor_op(val, const1, batch_id)
 
-            # tmp2 = op3(val, const3)
-            if op3 == "<<":
-                tmp2 = self.shl_op(val, const3, batch_id)
-            else:  # ">>"
-                tmp2 = self.shr_op(val, const3, batch_id)
+                # tmp2 = op3(val, const3)
+                if op3 == "<<":
+                    tmp2 = self.shl_op(val, const3, batch_id)
+                else:  # ">>"
+                    tmp2 = self.shr_op(val, const3, batch_id)
 
-            # val = op2(tmp1, tmp2)
-            if op2 == "+":
-                val = self.add_op(tmp1, tmp2, batch_id)
-            else:  # "^"
-                val = self.xor_op(tmp1, tmp2, batch_id)
+                # val = op2(tmp1, tmp2)
+                if op2 == "+":
+                    val = self.add_op(tmp1, tmp2, batch_id)
+                else:  # "^"
+                    val = self.xor_op(tmp1, tmp2, batch_id)
 
             # Debug compare for each element
             if self.enable_debug:
@@ -813,13 +832,25 @@ class KernelBuilder:
         values_ptr = self.load(values_ptr_addr)
 
         # Pre-broadcast hash constants ONCE (shared across all batches)
-        hash_consts: list[tuple[Op, Op]] = []
+        # For stages where op1="+" and op2="+" and op3="<<", we can fuse:
+        #   (val + c1) + (val << shift) = val * (1 + (1<<shift)) + c1
+        hash_consts: list[tuple[Op, Op, Op]] = []
         for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
             const1_scalar = self.const(val1)
-            const3_scalar = self.const(val3)
             const1_vec = self.vbroadcast(const1_scalar)  # batch_id=None (shared)
-            const3_vec = self.vbroadcast(const3_scalar)  # batch_id=None (shared)
-            hash_consts.append((const1_vec, const3_vec))
+
+            # Check if this stage can be fused
+            if op1 == "+" and op2 == "+" and op3 == "<<":
+                # Fused multiplier: 1 + (1 << shift)
+                fused_mult_val = 1 + (1 << val3)
+                fused_mult_scalar = self.const(fused_mult_val)
+                fused_mult_vec = self.vbroadcast(fused_mult_scalar)
+                # No need for const3 in fused case
+                hash_consts.append((const1_vec, None, fused_mult_vec))
+            else:
+                const3_scalar = self.const(val3)
+                const3_vec = self.vbroadcast(const3_scalar)  # batch_id=None (shared)
+                hash_consts.append((const1_vec, const3_vec, None))
 
         # Pre-load level values for where-tree (levels 0-2)
         # Level 3 loads on-demand to reduce register pressure
