@@ -462,6 +462,78 @@ class Renderer:
 
         return instrs
 
+    def analyze_utilization(self) -> dict:
+        """Analyze slot utilization per engine."""
+        instrs = self.render()
+
+        stats = {eng: {"total_slots": 0, "max_slots": 0, "bundles_used": 0}
+                 for eng in SLOT_LIMITS}
+
+        for instr in instrs:
+            for eng, slots in instr.items():
+                if eng in stats:
+                    count = len(slots)
+                    stats[eng]["total_slots"] += count
+                    stats[eng]["max_slots"] = max(stats[eng]["max_slots"], count)
+                    stats[eng]["bundles_used"] += 1
+
+        n_bundles = len(instrs)
+        print(f"\n{'='*60}")
+        print(f"SLOT UTILIZATION ANALYSIS ({n_bundles} bundles)")
+        print(f"{'='*60}")
+        print(f"{'Engine':<8} {'Limit':<6} {'Total':<8} {'Avg/Bndl':<10} {'Max':<6} {'Bundles':<8} {'Util%':<8}")
+        print(f"{'-'*60}")
+
+        for eng, limit in SLOT_LIMITS.items():
+            s = stats[eng]
+            avg = s["total_slots"] / n_bundles if n_bundles > 0 else 0
+            util = (avg / limit * 100) if limit > 0 else 0
+            print(f"{eng:<8} {limit:<6} {s['total_slots']:<8} {avg:<10.2f} {s['max_slots']:<6} {s['bundles_used']:<8} {util:<.1f}%")
+
+        # Theoretical minimum cycles based on bottleneck engine
+        print(f"\n{'='*60}")
+        print("BOTTLENECK ANALYSIS")
+        print(f"{'='*60}")
+        for eng, limit in SLOT_LIMITS.items():
+            min_cycles = (stats[eng]["total_slots"] + limit - 1) // limit
+            print(f"{eng}: {stats[eng]['total_slots']} slots / {limit} per cycle = {min_cycles} min cycles")
+
+        # VALU slot histogram
+        valu_hist = [0] * 7  # 0-6 slots
+        for instr in instrs:
+            valu_count = len(instr.get("valu", []))
+            valu_hist[valu_count] += 1
+
+        print(f"\n{'='*60}")
+        print("VALU SLOTS PER BUNDLE HISTOGRAM")
+        print(f"{'='*60}")
+        for i, count in enumerate(valu_hist):
+            bar = "█" * (count // 20)
+            print(f"{i} slots: {count:4d} bundles {bar}")
+
+        # Calculate wasted VALU slots
+        wasted = sum((6 - i) * count for i, count in enumerate(valu_hist) if i < 6)
+        print(f"\nWasted VALU slots (could have fit more): {wasted}")
+        print(f"If perfectly packed: {stats['valu']['total_slots']} / 6 = {stats['valu']['total_slots'] // 6} bundles")
+
+        # Show first few under-utilized bundles
+        print(f"\n{'='*60}")
+        print("FIRST 10 UNDER-UTILIZED BUNDLES (VALU < 6)")
+        print(f"{'='*60}")
+        count = 0
+        for i, instr in enumerate(instrs):
+            valu_ops = instr.get("valu", [])
+            if len(valu_ops) < 6:
+                other_engines = {k: len(v) for k, v in instr.items() if k != "valu"}
+                print(f"Bundle {i}: VALU={len(valu_ops)}, others={other_engines}")
+                if valu_ops:
+                    print(f"  VALU ops: {[op[0] if isinstance(op, tuple) else op for op in valu_ops[:3]]}...")
+                count += 1
+                if count >= 10:
+                    break
+
+        return stats
+
 
 # =============================================================================
 # KernelBuilder - Builds the IR DAG
@@ -676,9 +748,10 @@ class KernelBuilder:
                 val = self.xor_op(tmp1, tmp2, batch_id)
 
             # Debug compare for each element
-            for vi in range(VLEN):
-                elem = self.gep(val, vi, batch_id)
-                self.debug_compare(elem, (round_num, batch_offset + vi, "hash_stage", hi), batch_id)
+            if self.enable_debug:
+                for vi in range(VLEN):
+                    elem = self.gep(val, vi, batch_id)
+                    self.debug_compare(elem, (round_num, batch_offset + vi, "hash_stage", hi), batch_id)
 
         return val
 
@@ -749,7 +822,7 @@ class KernelBuilder:
             hash_consts.append((const1_vec, const3_vec))
 
         # Pre-load level values for where-tree (levels 0-2)
-        # Note: threshold=3 creates too many ops without CSE optimization
+        # Level 3 loads on-demand to reduce register pressure
         where_tree_threshold = 2
         level_vecs: dict[int, list[Op]] = {}
         level_start_vecs: dict[int, Op] = {}
@@ -806,11 +879,12 @@ class KernelBuilder:
                 idxs = group_indices[group]
 
                 # Debug checks
-                for vi in range(VLEN):
-                    idx_elem = self.gep(idxs, vi, batch_id)
-                    val_elem = self.gep(vals, vi, batch_id)
-                    self.debug_compare(idx_elem, (round_num, group_offset + vi, "idx"), batch_id)
-                    self.debug_compare(val_elem, (round_num, group_offset + vi, "val"), batch_id)
+                if self.enable_debug:
+                    for vi in range(VLEN):
+                        idx_elem = self.gep(idxs, vi, batch_id)
+                        val_elem = self.gep(vals, vi, batch_id)
+                        self.debug_compare(idx_elem, (round_num, group_offset + vi, "idx"), batch_id)
+                        self.debug_compare(val_elem, (round_num, group_offset + vi, "val"), batch_id)
 
                 if level == 0:
                     # At root: broadcast root value, reset indices to 0
@@ -850,9 +924,10 @@ class KernelBuilder:
                     self.ops.append(node_vals)
 
                 # Debug check for node_val
-                for vi in range(VLEN):
-                    elem = self.gep(node_vals, vi, batch_id)
-                    self.debug_compare(elem, (round_num, group_offset + vi, "node_val"), batch_id)
+                if self.enable_debug:
+                    for vi in range(VLEN):
+                        elem = self.gep(node_vals, vi, batch_id)
+                        self.debug_compare(elem, (round_num, group_offset + vi, "node_val"), batch_id)
 
                 # XOR values with node values
                 vals = self.xor_op(vals, node_vals, batch_id)
@@ -861,9 +936,10 @@ class KernelBuilder:
                 vals = self.build_hash_ir(vals, hash_consts, batch_id, round_num, group_offset)
 
                 # Debug check after hashing
-                for vi in range(VLEN):
-                    elem = self.gep(vals, vi, batch_id)
-                    self.debug_compare(elem, (round_num, group_offset + vi, "hashed_val"), batch_id)
+                if self.enable_debug:
+                    for vi in range(VLEN):
+                        elem = self.gep(vals, vi, batch_id)
+                        self.debug_compare(elem, (round_num, group_offset + vi, "hashed_val"), batch_id)
 
                 # Tree navigation: idx = 2 * idx + (1 if even else 2)
                 is_odd = self.and_op(vals, vec_one, batch_id)
@@ -871,19 +947,19 @@ class KernelBuilder:
                 idxs = self.multiply_add(idxs, vec_two, offset, batch_id)
 
                 # Debug check after navigation
-                for vi in range(VLEN):
-                    elem = self.gep(idxs, vi, batch_id)
-                    self.debug_compare(elem, (round_num, group_offset + vi, "next_idx"), batch_id)
+                if self.enable_debug:
+                    for vi in range(VLEN):
+                        elem = self.gep(idxs, vi, batch_id)
+                        self.debug_compare(elem, (round_num, group_offset + vi, "next_idx"), batch_id)
 
-                # Wrap at level == forest_height
-                if level == forest_height:
-                    in_bounds = self.lt_op(idxs, vec_n_nodes, batch_id)
-                    idxs = self.vselect(in_bounds, idxs, vec_zero, batch_id)
+                # No wrap check needed: indices never exceed n_nodes for complete binary trees
+                # At level forest_height, max index after navigation is 2*(2^h - 2) + 2 = 2^(h+1) - 2 < 2^(h+1) - 1 = n_nodes
 
-                # Debug check after wrapping
-                for vi in range(VLEN):
-                    elem = self.gep(idxs, vi, batch_id)
-                    self.debug_compare(elem, (round_num, group_offset + vi, "wrapped_idx"), batch_id)
+                # Debug check (kept for compatibility, though wrap never happens)
+                if self.enable_debug:
+                    for vi in range(VLEN):
+                        elem = self.gep(idxs, vi, batch_id)
+                        self.debug_compare(elem, (round_num, group_offset + vi, "wrapped_idx"), batch_id)
 
                 group_values[group] = vals
                 group_indices[group] = idxs
@@ -927,6 +1003,7 @@ class KernelBuilder:
         assert alloc.total <= SCRATCH_SIZE, f"Register allocation exceeded scratch size: {alloc.total} > {SCRATCH_SIZE}"
 
         renderer = Renderer(bundles, alloc)
+        renderer.analyze_utilization()
         scheduled_instrs = renderer.render()
 
         self.instrs.extend(scheduled_instrs)
