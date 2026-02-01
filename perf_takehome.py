@@ -858,10 +858,15 @@ class KernelBuilder:
                 const3_vec = self.vbroadcast(const3_scalar)  # batch_id=None (shared)
                 hash_consts.append((const1_vec, const3_vec, None))
 
-        # Pre-load level values for where-tree (levels 0-3)
-        # Level 4+ uses scattered loads
-        # Process groups in two phases to reduce register pressure
-        where_tree_threshold = 3
+        # Pre-load level values for where-tree
+        # Use level 3 threshold only when register pressure allows
+        # Estimate based on work factor: rounds * num_groups
+        work_factor = rounds * num_groups
+        if work_factor <= 512:  # e.g., 16 rounds × 32 groups
+            where_tree_threshold = 3
+        else:
+            where_tree_threshold = 2  # High pressure, skip level 3
+
         level_vecs: dict[int, list[Op]] = {}
         level_start_vecs: dict[int, Op] = {}
 
@@ -886,11 +891,19 @@ class KernelBuilder:
                 vec_node = self.vbroadcast(node_val)  # batch_id=None (shared)
                 level_vecs[level].append(vec_node)
 
-        # Process groups in two phases to reduce register pressure
-        groups_per_phase = num_groups // 2
+        # Process groups in phases to manage register pressure
+        # Use more phases for high rounds × groups to stay under SCRATCH_SIZE
+        work_factor = rounds * num_groups
+        if work_factor > 400:  # e.g., 20 rounds × 32 groups = 640
+            num_phases = 8
+        elif work_factor > 300:
+            num_phases = 4
+        else:
+            num_phases = 2
+        groups_per_phase = num_groups // num_phases
         all_stores = []
 
-        for phase in range(2):
+        for phase in range(num_phases):
             phase_start = phase * groups_per_phase
             phase_end = phase_start + groups_per_phase
 
@@ -950,7 +963,7 @@ class KernelBuilder:
                             right = self.vselect(bit0, level_vecs[2][3], level_vecs[2][2], batch_id)
                             bit1 = self.shr_op(relative_idx, vec_one, batch_id)
                             node_vals = self.vselect(bit1, right, left, batch_id)
-                        elif level == 3:
+                        elif level == 3 and 3 in level_vecs:
                             # 8 values: 7 selects (binary tree)
                             v = level_vecs[3]
                             bit0 = self.and_op(relative_idx, vec_one, batch_id)
@@ -1056,7 +1069,7 @@ class KernelBuilder:
         assert alloc.total <= SCRATCH_SIZE, f"Register allocation exceeded scratch size: {alloc.total} > {SCRATCH_SIZE}"
 
         renderer = Renderer(bundles, alloc)
-        renderer.analyze_utilization()  # Uncomment for profiling
+        # renderer.analyze_utilization()  # Uncomment for profiling
         scheduled_instrs = renderer.render()
 
         self.instrs.extend(scheduled_instrs)
