@@ -540,6 +540,12 @@ class Renderer:
         mid_under = [(i, instr) for i, instr in under_utilized if mid_start < i < mid_end]
         print(f"\n{len(mid_under)} under-utilized bundles in middle (bundles {mid_start}-{mid_end})")
 
+        # Analyze mid under-utilized bundles
+        if mid_under:
+            print("\nSample of middle under-utilized bundles:")
+            for i, instr in mid_under[:5]:
+                print(f"  Bundle {i}: {dict((k, len(v)) for k, v in instr.items())}")
+
         return stats
 
 
@@ -852,9 +858,10 @@ class KernelBuilder:
                 const3_vec = self.vbroadcast(const3_scalar)  # batch_id=None (shared)
                 hash_consts.append((const1_vec, const3_vec, None))
 
-        # Pre-load level values for where-tree (levels 0-2)
-        # Level 3 loads on-demand to reduce register pressure
-        where_tree_threshold = 2
+        # Pre-load level values for where-tree (levels 0-3)
+        # Level 4+ uses scattered loads
+        # Process groups in two phases to reduce register pressure
+        where_tree_threshold = 3
         level_vecs: dict[int, list[Op]] = {}
         level_start_vecs: dict[int, Op] = {}
 
@@ -879,141 +886,156 @@ class KernelBuilder:
                 vec_node = self.vbroadcast(node_val)  # batch_id=None (shared)
                 level_vecs[level].append(vec_node)
 
-        # Load initial values for each group (batch)
-        group_values: list[Op] = []  # Current values for each group
-        group_indices: list[Op] = []  # Current indices for each group
+        # Process groups in two phases to reduce register pressure
+        groups_per_phase = num_groups // 2
+        all_stores = []
 
-        for group in range(num_groups):
-            batch_id = group
-            group_offset = group * VLEN
-            offset_const = self.const(group_offset)
+        for phase in range(2):
+            phase_start = phase * groups_per_phase
+            phase_end = phase_start + groups_per_phase
 
-            # Load values
-            val_addr = self.add_op(values_ptr, offset_const, batch_id)
-            vals = self.vload(val_addr, batch_id)
-            group_values.append(vals)
+            # Load initial values for this phase's groups
+            group_values: list[Op] = []
+            group_indices: list[Op] = []
 
-            # Load indices
-            idx_addr = self.add_op(indices_ptr, offset_const, batch_id)
-            idxs = self.vload(idx_addr, batch_id)
-            group_indices.append(idxs)
-
-        # Process all rounds
-        for round_num in range(rounds):
-            level = round_num % (forest_height + 1)
-
-            for group in range(num_groups):
+            for group in range(phase_start, phase_end):
                 batch_id = group
                 group_offset = group * VLEN
+                offset_const = self.const(group_offset)
 
-                vals = group_values[group]
-                idxs = group_indices[group]
+                # Load values
+                val_addr = self.add_op(values_ptr, offset_const, batch_id)
+                vals = self.vload(val_addr, batch_id)
+                group_values.append(vals)
 
-                # Debug checks
-                if self.enable_debug:
-                    for vi in range(VLEN):
-                        idx_elem = self.gep(idxs, vi, batch_id)
-                        val_elem = self.gep(vals, vi, batch_id)
-                        self.debug_compare(idx_elem, (round_num, group_offset + vi, "idx"), batch_id)
-                        self.debug_compare(val_elem, (round_num, group_offset + vi, "val"), batch_id)
+                # Load indices
+                idx_addr = self.add_op(indices_ptr, offset_const, batch_id)
+                idxs = self.vload(idx_addr, batch_id)
+                group_indices.append(idxs)
 
-                if level == 0:
-                    # At root: broadcast root value, reset indices to 0
-                    node_vals = level_vecs[0][0]
-                    idxs = vec_zero
+            # Process all rounds for this phase
+            for round_num in range(rounds):
+                level = round_num % (forest_height + 1)
 
-                elif level <= where_tree_threshold:
-                    # Use manual where-tree (more efficient than recursive for small levels)
-                    vec_level_start = level_start_vecs[level]  # Reuse pre-broadcast vector
-                    relative_idx = self.sub_op(idxs, vec_level_start, batch_id)
+                for local_group, group in enumerate(range(phase_start, phase_end)):
+                    batch_id = group
+                    group_offset = group * VLEN
 
-                    if level == 1:
-                        # 2 values: 1 select based on bit 0
-                        node_vals = self.vselect(relative_idx, level_vecs[1][1], level_vecs[1][0], batch_id)
-                    elif level == 2:
-                        # 4 values: 3 selects
-                        bit0 = self.and_op(relative_idx, vec_one, batch_id)
-                        left = self.vselect(bit0, level_vecs[2][1], level_vecs[2][0], batch_id)
-                        right = self.vselect(bit0, level_vecs[2][3], level_vecs[2][2], batch_id)
-                        bit1 = self.shr_op(relative_idx, vec_one, batch_id)
-                        node_vals = self.vselect(bit1, right, left, batch_id)
+                    vals = group_values[local_group]
+                    idxs = group_indices[local_group]
 
-                else:
-                    # Large level: scattered loads
-                    # We need to load each element individually
-                    # This is tricky in our IR - we'll use GEP to extract elements
-                    # and then load them, finally vectorize
-                    loaded_elems = []
-                    for vi in range(VLEN):
-                        idx_elem = self.gep(idxs, vi, batch_id)
-                        addr = self.add_op(forest_ptr, idx_elem, batch_id)
-                        node_val = self.load(addr, batch_id)
-                        loaded_elems.append(node_val)
+                    # Debug checks
+                    if self.enable_debug:
+                        for vi in range(VLEN):
+                            idx_elem = self.gep(idxs, vi, batch_id)
+                            val_elem = self.gep(vals, vi, batch_id)
+                            self.debug_compare(idx_elem, (round_num, group_offset + vi, "idx"), batch_id)
+                            self.debug_compare(val_elem, (round_num, group_offset + vi, "val"), batch_id)
 
-                    # Vectorize the loaded elements
-                    node_vals = Op("vectorize", tuple(loaded_elems), (), dtype_count=8, batch_id=batch_id)
-                    self.ops.append(node_vals)
+                    if level == 0:
+                        # At root: broadcast root value, reset indices to 0
+                        node_vals = level_vecs[0][0]
+                        idxs = vec_zero
 
-                # Debug check for node_val
-                if self.enable_debug:
-                    for vi in range(VLEN):
-                        elem = self.gep(node_vals, vi, batch_id)
-                        self.debug_compare(elem, (round_num, group_offset + vi, "node_val"), batch_id)
+                    elif level <= where_tree_threshold:
+                        # Use manual where-tree
+                        vec_level_start = level_start_vecs[level]
+                        relative_idx = self.sub_op(idxs, vec_level_start, batch_id)
 
-                # XOR values with node values
-                vals = self.xor_op(vals, node_vals, batch_id)
+                        if level == 1:
+                            node_vals = self.vselect(relative_idx, level_vecs[1][1], level_vecs[1][0], batch_id)
+                        elif level == 2:
+                            bit0 = self.and_op(relative_idx, vec_one, batch_id)
+                            left = self.vselect(bit0, level_vecs[2][1], level_vecs[2][0], batch_id)
+                            right = self.vselect(bit0, level_vecs[2][3], level_vecs[2][2], batch_id)
+                            bit1 = self.shr_op(relative_idx, vec_one, batch_id)
+                            node_vals = self.vselect(bit1, right, left, batch_id)
+                        elif level == 3:
+                            # 8 values: 7 selects (binary tree)
+                            v = level_vecs[3]
+                            bit0 = self.and_op(relative_idx, vec_one, batch_id)
+                            bit1 = self.shr_op(relative_idx, vec_one, batch_id)
+                            bit1 = self.and_op(bit1, vec_one, batch_id)
+                            bit2 = self.shr_op(relative_idx, vec_two, batch_id)
+                            sel_01 = self.vselect(bit0, v[1], v[0], batch_id)
+                            sel_23 = self.vselect(bit0, v[3], v[2], batch_id)
+                            sel_45 = self.vselect(bit0, v[5], v[4], batch_id)
+                            sel_67 = self.vselect(bit0, v[7], v[6], batch_id)
+                            sel_0123 = self.vselect(bit1, sel_23, sel_01, batch_id)
+                            sel_4567 = self.vselect(bit1, sel_67, sel_45, batch_id)
+                            node_vals = self.vselect(bit2, sel_4567, sel_0123, batch_id)
 
-                # Hash
-                vals = self.build_hash_ir(vals, hash_consts, batch_id, round_num, group_offset)
+                    else:
+                        # Large level: scattered loads
+                        loaded_elems = []
+                        for vi in range(VLEN):
+                            idx_elem = self.gep(idxs, vi, batch_id)
+                            addr = self.add_op(forest_ptr, idx_elem, batch_id)
+                            node_val = self.load(addr, batch_id)
+                            loaded_elems.append(node_val)
 
-                # Debug check after hashing
-                if self.enable_debug:
-                    for vi in range(VLEN):
-                        elem = self.gep(vals, vi, batch_id)
-                        self.debug_compare(elem, (round_num, group_offset + vi, "hashed_val"), batch_id)
+                        node_vals = Op("vectorize", tuple(loaded_elems), (), dtype_count=8, batch_id=batch_id)
+                        self.ops.append(node_vals)
 
-                # Tree navigation: idx = 2 * idx + (1 if even else 2)
-                is_odd = self.and_op(vals, vec_one, batch_id)
-                offset = self.vselect(is_odd, vec_two, vec_one, batch_id)
-                idxs = self.multiply_add(idxs, vec_two, offset, batch_id)
+                    # Debug check for node_val
+                    if self.enable_debug:
+                        for vi in range(VLEN):
+                            elem = self.gep(node_vals, vi, batch_id)
+                            self.debug_compare(elem, (round_num, group_offset + vi, "node_val"), batch_id)
 
-                # Debug check after navigation
-                if self.enable_debug:
-                    for vi in range(VLEN):
-                        elem = self.gep(idxs, vi, batch_id)
-                        self.debug_compare(elem, (round_num, group_offset + vi, "next_idx"), batch_id)
+                    # XOR values with node values
+                    vals = self.xor_op(vals, node_vals, batch_id)
 
-                # No wrap check needed: indices never exceed n_nodes for complete binary trees
-                # At level forest_height, max index after navigation is 2*(2^h - 2) + 2 = 2^(h+1) - 2 < 2^(h+1) - 1 = n_nodes
+                    # Hash
+                    vals = self.build_hash_ir(vals, hash_consts, batch_id, round_num, group_offset)
 
-                # Debug check (kept for compatibility, though wrap never happens)
-                if self.enable_debug:
-                    for vi in range(VLEN):
-                        elem = self.gep(idxs, vi, batch_id)
-                        self.debug_compare(elem, (round_num, group_offset + vi, "wrapped_idx"), batch_id)
+                    # Debug check after hashing
+                    if self.enable_debug:
+                        for vi in range(VLEN):
+                            elem = self.gep(vals, vi, batch_id)
+                            self.debug_compare(elem, (round_num, group_offset + vi, "hashed_val"), batch_id)
 
-                group_values[group] = vals
-                group_indices[group] = idxs
+                    # Tree navigation: idx = 2 * idx + (1 if even else 2)
+                    is_odd = self.and_op(vals, vec_one, batch_id)
+                    offset = self.add_op(vec_one, is_odd, batch_id)
+                    idxs = self.multiply_add(idxs, vec_two, offset, batch_id)
 
-        # Store final values AND indices back to memory
-        stores = []
-        for group in range(num_groups):
-            batch_id = group
-            group_offset = group * VLEN
-            offset_const = self.const(group_offset)
+                    # Debug check after navigation
+                    if self.enable_debug:
+                        for vi in range(VLEN):
+                            elem = self.gep(idxs, vi, batch_id)
+                            self.debug_compare(elem, (round_num, group_offset + vi, "next_idx"), batch_id)
 
-            # Store values
-            val_addr = self.add_op(values_ptr, offset_const, batch_id)
-            store_val = self.vstore(val_addr, group_values[group], batch_id)
-            stores.append(store_val)
+                    # Wrap check at level == forest_height
+                    if level == forest_height:
+                        in_bounds = self.lt_op(idxs, vec_n_nodes, batch_id)
+                        idxs = self.mul_op(idxs, in_bounds, batch_id)
 
-            # Store indices
-            idx_addr = self.add_op(indices_ptr, offset_const, batch_id)
-            store_idx = self.vstore(idx_addr, group_indices[group], batch_id)
-            stores.append(store_idx)
+                    # Debug check after wrapping
+                    if self.enable_debug:
+                        for vi in range(VLEN):
+                            elem = self.gep(idxs, vi, batch_id)
+                            self.debug_compare(elem, (round_num, group_offset + vi, "wrapped_idx"), batch_id)
+
+                    group_values[local_group] = vals
+                    group_indices[local_group] = idxs
+
+            # Store results for this phase
+            for local_group, group in enumerate(range(phase_start, phase_end)):
+                batch_id = group
+                group_offset = group * VLEN
+                offset_const = self.const(group_offset)
+
+                val_addr = self.add_op(values_ptr, offset_const, batch_id)
+                store_val = self.vstore(val_addr, group_values[local_group], batch_id)
+                all_stores.append(store_val)
+
+                idx_addr = self.add_op(indices_ptr, offset_const, batch_id)
+                store_idx = self.vstore(idx_addr, group_indices[local_group], batch_id)
+                all_stores.append(store_idx)
 
         # Create sink
-        self.sink(*stores)
+        self.sink(*all_stores)
 
         # Schedule, allocate registers, render
         import time
@@ -1034,7 +1056,7 @@ class KernelBuilder:
         assert alloc.total <= SCRATCH_SIZE, f"Register allocation exceeded scratch size: {alloc.total} > {SCRATCH_SIZE}"
 
         renderer = Renderer(bundles, alloc)
-        renderer.analyze_utilization()
+        renderer.analyze_utilization()  # Uncomment for profiling
         scheduled_instrs = renderer.render()
 
         self.instrs.extend(scheduled_instrs)
