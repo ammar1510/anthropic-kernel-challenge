@@ -40,7 +40,7 @@ from problem import (
 
 
 # =============================================================================
-# IR (Intermediate Representation) - Similar to tinygrad's UOp
+# IR (Intermediate Representation)
 # =============================================================================
 
 @dataclass
@@ -48,7 +48,7 @@ class Op:
     """
     Represents an operation in the computation DAG.
 
-    Similar to tinygrad's UOp - each Op has references to its input Ops,
+    each Op has references to its input Ops,
     forming an explicit dependency graph.
     """
     op_type: str                          # "add", "xor", "vload", "vbroadcast", etc.
@@ -677,7 +677,7 @@ class KernelBuilder:
         return op
 
     def select_with_where_tree(self, values: list[Op], relative_idx: Op, batch_id: int, is_top: bool = True, vec_one: Op = None) -> Op:
-        """Build a balanced binary tree of vselects (recursive, matching tinygrad)."""
+        """Build a balanced binary tree of vselects."""
         n = len(values)
         if n == 1:
             return values[0]  # Already broadcast, just return it
@@ -859,13 +859,18 @@ class KernelBuilder:
                 hash_consts.append((const1_vec, const3_vec, None))
 
         # Pre-load level values for where-tree
-        # Use level 3 threshold only when register pressure allows
-        # Estimate based on work factor: rounds * num_groups
+        # Level 3 adds ~64 registers - only use when work_factor is low
         work_factor = rounds * num_groups
-        if work_factor <= 512:  # e.g., 16 rounds × 32 groups
-            where_tree_threshold = 3
+        # Compute phases first to know register budget
+        if work_factor > 400:
+            tentative_phases = 8
+        elif work_factor > 300:
+            tentative_phases = 4
         else:
-            where_tree_threshold = 2  # High pressure, skip level 3
+            tentative_phases = 2
+        # Empirically: level 3 only fits when work_factor <= 512 (e.g. 16×32)
+        # Higher work factors create too many intermediates
+        where_tree_threshold = 3 if work_factor <= 512 else 2
 
         level_vecs: dict[int, list[Op]] = {}
         level_start_vecs: dict[int, Op] = {}
@@ -891,15 +896,8 @@ class KernelBuilder:
                 vec_node = self.vbroadcast(node_val)  # batch_id=None (shared)
                 level_vecs[level].append(vec_node)
 
-        # Process groups in phases to manage register pressure
-        # Use more phases for high rounds × groups to stay under SCRATCH_SIZE
-        work_factor = rounds * num_groups
-        if work_factor > 400:  # e.g., 20 rounds × 32 groups = 640
-            num_phases = 8
-        elif work_factor > 300:
-            num_phases = 4
-        else:
-            num_phases = 2
+        # Process groups in phases (already computed above)
+        num_phases = tentative_phases
         groups_per_phase = num_groups // num_phases
         all_stores = []
 
